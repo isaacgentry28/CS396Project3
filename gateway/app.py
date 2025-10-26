@@ -1,45 +1,97 @@
-﻿from fastapi import FastAPI
-import os, httpx
+﻿# gateway/app.py
+import uuid, time, httpx
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field, conint
 
 app = FastAPI(title="Gateway")
 
-BIGO_URL = os.getenv("BIGO_URL", "http://big_o:8090")
-RECURRENCE_URL = os.getenv("RECURRENCE_URL", "http://recurrence:8091")
-PRESENTER_URL = os.getenv("PRESENTER_URL", "http://presenter:8092")
+class Recurrence(BaseModel):
+    a: conint(ge=1)
+    b: conint(ge=2)
+    f: str = Field(min_length=1)
+
+class AnalyzeReq(BaseModel):
+    algo_name: str = Field(min_length=1)
+    code: str = Field(min_length=1)
+    recur: Recurrence
+
+TIMEOUT_SECS = 3.0
 
 @app.get("/healthz")
 def healthz():
-    return {"status": "ok"}
+    return {"status":"ok"}
 
 @app.post("/analyze")
-async def analyze(payload: dict):
-    # Call big_o and recurrence, then pass to presenter
-    async with httpx.AsyncClient(timeout=5.0) as client:
-        bigo = await client.post(f"{BIGO_URL}/infer",
-                                 json={"code": payload.get("code",""),
-                                       "algo_name": payload.get("algo_name","")})
-        rec  = await client.post(f"{RECURRENCE_URL}/solve",
-                                 json=payload.get("recur", {"a":2,"b":2,"f":"n"}))
-        bigo.raise_for_status()
-        rec.raise_for_status()
+async def analyze(req: AnalyzeReq):
+    request_id = str(uuid.uuid4())
+    t0 = time.perf_counter()
 
-        combined = {
-            "big_o": bigo.json().get("big_o"),
-            "recurrence": rec.json().get("recurrence"),
-            "rec_big_o": rec.json().get("big_o"),
-            "explanations": []
-        }
-        if bigo.json().get("reasoning"):
-            combined["explanations"] += bigo.json()["reasoning"]
-        if rec.json().get("explanation"):
-            combined["explanations"].append(rec.json()["explanation"])
+    headers = {"X-Request-ID": request_id}
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT_SECS) as client:
+            # big_o
+            bo_resp = await client.post(
+                "http://big_o:8090/infer",
+                json={"algo_name": req.algo_name, "code": req.code},
+                headers=headers,
+            )
+            bo_resp.raise_for_status()
+            bo = bo_resp.json()
 
-        pres = await client.post(f"{PRESENTER_URL}/render", json={
-            "algo_name": payload.get("algo_name",""),
-            "big_o": combined["big_o"] or combined["rec_big_o"],
-            "recurrence": combined["recurrence"],
-            "explanations": combined["explanations"],
-        })
-        pres.raise_for_status()
-        combined["render"] = pres.json()
-        return combined
+            # recurrence
+            rec_resp = await client.post(
+                "http://recurrence:8091/solve",
+                json={"a": req.recur.a, "b": req.recur.b, "f": req.recur.f},
+                headers=headers,
+            )
+            rec_resp.raise_for_status()
+            rec = rec_resp.json()
+
+            # presenter
+            pr_resp = await client.post(
+                "http://presenter:8092/present",
+                json={
+                    "algo_name": req.algo_name,
+                    "big_o": bo.get("big_o"),
+                    "bo_reasons": bo.get("reasoning", []),
+                    "recurrence": rec.get("recurrence"),
+                    "rec_big_o": rec.get("big_o"),
+                    "rec_reasons": rec.get("reasoning", []),
+                    # pass request_id down so it can be echoed in meta
+                    "request_id": request_id
+                },
+                headers=headers,
+            )
+            pr_resp.raise_for_status()
+            rendered = pr_resp.json()
+
+    except httpx.TimeoutException:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        print(f"[{request_id}] timeout after {elapsed_ms}ms")
+        raise HTTPException(status_code=502, detail="One or more backends timed out.")
+    except httpx.HTTPStatusError as e:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        print(f"[{request_id}] backend error: {e.response.status_code} after {elapsed_ms}ms")
+        raise HTTPException(status_code=502, detail="Backend returned an error.")
+    except Exception as e:
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        print(f"[{request_id}] unexpected error: {e} after {elapsed_ms}ms")
+        raise HTTPException(status_code=500, detail="Unexpected gateway error.")
+
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    print(f"[{request_id}] OK elapsed_ms={elapsed_ms}")
+
+    # Add meta (request_id + elapsed_ms) to the final response
+    render = rendered.get("render", {})
+    meta = render.get("meta", {})
+    meta.update({"request_id": request_id, "elapsed_ms": elapsed_ms})
+    render["meta"] = meta
+
+    return {
+        "big_o": bo.get("big_o"),
+        "recurrence": rec.get("recurrence"),
+        "rec_big_o": rec.get("big_o"),
+        "explanations": (bo.get("reasoning", []) + rec.get("reasoning", [])),
+        "render": render,
+        "request_id": request_id  # also at top-level for convenience
+    }
