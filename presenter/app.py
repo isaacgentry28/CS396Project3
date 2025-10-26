@@ -1,42 +1,49 @@
-﻿from fastapi import FastAPI
+﻿# presenter/app.py
+from fastapi import FastAPI, Request
 from pydantic import BaseModel
-from jinja2 import Template
+from typing import List, Optional, Dict, Any
 
 app = FastAPI(title="Presenter")
 
-class RenderReq(BaseModel):
-    algo_name: str = ""
+class PresentReq(BaseModel):
+    algo_name: str
     big_o: str
-    recurrence: str | None = None
-    explanations: list[str] = []
+    bo_reasons: List[str] = []
+    recurrence: str
+    rec_big_o: str
+    rec_reasons: List[str] = []
+    request_id: Optional[str] = None  # new
 
 @app.get("/healthz")
 def healthz():
-    return {"status":"ok"}
+    return {"status": "ok"}
 
-TPL = Template("""
-<h2>{{ big_o }}</h2>
-{% if algo_name %}<h3>{{ algo_name }}</h3>{% endif %}
-{% if recurrence %}<p><b>Recurrence:</b> {{ recurrence }}</p>{% endif %}
-<ul>
-{% for e in explanations %}
-  <li>{{ e }}</li>
-{% endfor %}
-</ul>
-""".strip())
+@app.post("/present")
+def present(req: PresentReq, request: Request):
+    # Build explanations list
+    reasons = []
+    reasons.extend(req.bo_reasons or [])
+    reasons.extend(req.rec_reasons or [])
 
-@app.post("/render")
-def render(req: RenderReq):
-    html = TPL.render(
-        algo_name=req.algo_name,
-        big_o=req.big_o,
-        recurrence=req.recurrence,
-        explanations=req.explanations,
+    html = (
+        f"<h2>{req.big_o}</h2>\n"
+        f"<h3>{req.algo_name}</h3>\n"
+        f"<p><b>Recurrence:</b> {req.recurrence}</p>\n"
+        "<ul>\n"
+        + "".join(f"<li>{r}</li>\n" for r in reasons)
+        + "</ul>"
     )
-    md_lines = [f"## {req.big_o}"]
-    if req.algo_name: md_lines.append(f"### {req.algo_name}")
-    if req.recurrence: md_lines.append(f"**Recurrence:** {req.recurrence}")
-    if req.explanations:
-        md_lines.append("")
-        md_lines += [f"- {e}" for e in req.explanations]
-    return {"html": html, "markdown": "\n".join(md_lines)}
+    md = (
+        f"## {req.big_o}\n"
+        f"### {req.algo_name}\n"
+        f"**Recurrence:** {req.recurrence}\n\n"
+        + "".join(f"- {r}\n" for r in reasons)
+    )
+
+    # include request_id in meta; elapsed_ms will be added by the gateway on return
+    render = {
+        "html": html,
+        "markdown": md,
+        "meta": {"request_id": req.request_id} if req.request_id else {}
+    }
+    return {"render": render}
